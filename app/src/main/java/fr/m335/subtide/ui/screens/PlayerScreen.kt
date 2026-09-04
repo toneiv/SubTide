@@ -115,7 +115,8 @@ fun PlayerScreen(
         .asReversed()
         .firstOrNull { it.kind != "system" && (it.role == "segment" || it.role == "dj") }
         ?.text
-    val track = response?.nowPlaying
+    val track = (uiState as? PlayerUiState.Ready)?.displayedTrack
+    val trackAudibleAtMs = (uiState as? PlayerUiState.Ready)?.trackAudibleAtMs
     val isStreamOnline = response?.streamOnline ?: false
     val isStandby = state?.streamIdle == true
     val hostLabel = baseUrl.removePrefix("https://").removePrefix("http://")
@@ -131,13 +132,18 @@ fun PlayerScreen(
             nowMillis = System.currentTimeMillis()
         }
     }
-    // The radio stops streaming when nobody is listening to save resources, so `track.timestamp`
-    // can be left over from before the stream went idle — computing elapsed off it would then show
-    // a runaway value like 85:23 against a 03:59 track. Once elapsed overshoots the track's own
-    // duration, it's not a real position anymore, so reset it to 0 (the "starting up" state).
-    val rawElapsedSec = track?.timestamp?.let { startedAt ->
-        (nowMillis / 1000 - startedAt).toInt().coerceAtLeast(0)
+    // trackAudibleAtMs already accounts for the stream's buffer delay (PlayerViewModel shifts the
+    // server's live-edge timestamp into listener-time and holds the track switch until this moment is
+    // reached), so elapsed is a plain "now minus audible-at". It can briefly sit in the future right
+    // after a track switch is committed on a slow recomposition — coerced to 0 rather than going
+    // negative, the same "starting up" floor as the runaway-reset case below.
+    val rawElapsedSec = trackAudibleAtMs?.let { audibleAt ->
+        ((nowMillis - audibleAt) / 1000).toInt().coerceAtLeast(0)
     }
+    // The radio stops streaming when nobody is listening to save resources, so the stamp above can be
+    // left over from before the stream went idle — computing elapsed off it would then show a runaway
+    // value like 85:23 against a 03:59 track. Once elapsed overshoots the track's own duration, it's
+    // not a real position anymore, so reset it to 0 (the "starting up" state).
     val elapsedSec = rawElapsedSec?.let { raw ->
         val duration = track?.duration
         if (duration != null && raw > duration) 0 else raw

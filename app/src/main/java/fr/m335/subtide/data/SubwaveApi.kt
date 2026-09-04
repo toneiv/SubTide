@@ -54,6 +54,14 @@ data class StreamInfo(
     val opusEnabled: Boolean? = null,
     val flacEnabled: Boolean? = null,
     val aacEnabled: Boolean? = null,
+    /**
+     * Seconds of already-broadcast audio Icecast bursts to a client on connect — every listener sits
+     * this far behind the live edge for the whole connection (server default 22s, absent on an older
+     * deployment). Every timestamp this API publishes, [NowPlayingTrack.timestamp] included, is
+     * stamped at the live edge, so a listener-facing display must add this before treating that
+     * timestamp as "when the audio the listener hears actually started".
+     */
+    val bufferSeconds: Double? = null,
 )
 
 @Serializable
