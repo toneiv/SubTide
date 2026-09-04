@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Bundle
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ForwardingPlayer
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
 import androidx.media3.common.Player
@@ -29,6 +30,8 @@ import fr.m335.subtide.data.NowPlayingResponse
 import fr.m335.subtide.data.RequestSubmitBody
 import fr.m335.subtide.data.ServerPreferences
 import fr.m335.subtide.data.SubwaveApi
+import fr.m335.subtide.data.audibleAtMs
+import fr.m335.subtide.data.leadMsOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -93,6 +96,13 @@ class PlaybackService : MediaLibraryService() {
     @Volatile private var currentHistory: List<HistoryTrack> = emptyList()
     private lateinit var adminCredentials: AdminCredentials
 
+    // Listener buffer depth in ms, and the on-air track's audible-start/duration derived from it —
+    // see LiveTrackProgressPlayer for why the raw ExoPlayer can't supply these itself. Plain fields,
+    // not part of any flow: read once per LiveTrackProgressPlayer call, written once per 5s poll.
+    private var leadMs = 0L
+    @Volatile private var trackAudibleAtMs: Long? = null
+    @Volatile private var trackDurationMs: Long? = null
+
     override fun onCreate() {
         super.onCreate()
         adminCredentials = AdminCredentials(applicationContext)
@@ -117,7 +127,7 @@ class PlaybackService : MediaLibraryService() {
                 }
             }
         })
-        mediaSession = MediaLibrarySession.Builder(this, player, BrowseTreeCallback())
+        mediaSession = MediaLibrarySession.Builder(this, LiveTrackProgressPlayer(player), BrowseTreeCallback())
             .setSessionActivity(sessionActivityPendingIntent())
             .build()
         startPolling()
@@ -213,6 +223,11 @@ class PlaybackService : MediaLibraryService() {
     }
 
     private fun updatePlayer(baseUrl: String, response: NowPlayingResponse) {
+        response.stream?.leadMsOrNull()?.let { leadMs = it }
+        val track = response.nowPlaying
+        trackAudibleAtMs = track?.audibleAtMs(leadMs)
+        trackDurationMs = track?.duration?.let { it * 1000L }
+
         val metadata = buildMetadata(baseUrl, response)
         val mount = response.stream?.mount
         if (!streamUrlSet && mount != null) {
@@ -242,7 +257,59 @@ class PlaybackService : MediaLibraryService() {
             .setArtist(track?.artist)
             .setAlbumTitle(track?.album)
             .setArtworkUri(artworkUri)
+            // Read by Media3's legacy bridging alongside LiveTrackProgressPlayer.getDuration() to fill
+            // the Now Playing screen's total-time readout.
+            .setDurationMs(trackDurationMs)
             .build()
+    }
+
+    /**
+     * Wraps [player] for the [MediaSession] only, so Android Auto / the lock screen / the notification
+     * can show an elapsed/duration readout and progress bar for the ON-AIR TRACK — something the raw
+     * ExoPlayer has no concept of, since it just streams continuous Icecast audio with no track
+     * boundaries of its own (duration [C.TIME_UNSET], not seekable). Position and duration are derived
+     * the same way as the app's own UI ([fr.m335.subtide.ui.player.PlayerViewModel]): the server's
+     * live-edge `track.timestamp` shifted into listener-time by the stream's advertised buffer delay.
+     * Every other call — play/pause/volume/skip/... — forwards straight through to the real player.
+     */
+    private inner class LiveTrackProgressPlayer(player: Player) : ForwardingPlayer(player) {
+        // A bounded, non-live duration is what makes clients render a normal elapsed/total readout
+        // instead of a LIVE badge with no progress bar — this is a deliberate fiction, not a claim
+        // that the underlying stream is seekable.
+        override fun isCurrentMediaItemLive(): Boolean = false
+        override fun isCurrentMediaItemSeekable(): Boolean = false
+
+        // Strip every seek command so the progress bar renders as a read-only readout: this player's
+        // "position" is a fiction derived from server timestamps, not a real offset into the stream,
+        // and forwarding a seek to it would just skip around the raw Icecast bytes instead.
+        override fun getAvailableCommands(): Player.Commands =
+            player.availableCommands.buildUpon()
+                .removeAll(
+                    Player.COMMAND_SEEK_TO_DEFAULT_POSITION,
+                    Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_PREVIOUS_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_NEXT_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_TO_MEDIA_ITEM,
+                    Player.COMMAND_SEEK_BACK,
+                    Player.COMMAND_SEEK_FORWARD,
+                )
+                .build()
+
+        override fun getDuration(): Long = trackDurationMs ?: C.TIME_UNSET
+        override fun getContentDuration(): Long = duration
+
+        override fun getCurrentPosition(): Long {
+            val audibleAt = trackAudibleAtMs ?: return 0L
+            val elapsed = (System.currentTimeMillis() - audibleAt).coerceAtLeast(0L)
+            val duration = trackDurationMs
+            // Mirrors PlayerScreen's runaway-reset: a stream left idle can carry a stale timestamp far
+            // behind, which would otherwise show a position past the track's own duration.
+            return if (duration != null && duration > 0 && elapsed > duration) 0L else elapsed
+        }
+
+        override fun getContentPosition(): Long = currentPosition
+        override fun getBufferedPosition(): Long = currentPosition
+        override fun getContentBufferedPosition(): Long = currentPosition
     }
 
     /** Shown as the only root child until a server URL is set (see `OnboardingScreen`) — otherwise

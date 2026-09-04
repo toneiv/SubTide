@@ -10,6 +10,8 @@ import fr.m335.subtide.data.SessionResponse
 import fr.m335.subtide.data.StateResponse
 import fr.m335.subtide.data.StreamInfo
 import fr.m335.subtide.data.SubwaveApi
+import fr.m335.subtide.data.audibleAtMs
+import fr.m335.subtide.data.leadMsOrNull
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -50,10 +52,6 @@ sealed interface PlayerUiState {
 }
 
 private const val POLL_INTERVAL_MS = 5000L
-
-/** [StreamInfo.bufferSeconds] clamp — matches the web player's guard against a bad server value
- * parking the clock in the far future or winding it back past the track start. */
-private const val MAX_BUFFER_SECONDS = 60.0
 
 private fun trackKeyOf(track: NowPlayingTrack?): String? =
     track?.let { "${it.title} ${it.artist}" }
@@ -96,7 +94,7 @@ class PlayerViewModel(private val api: SubwaveApi, private val cache: NowPlaying
             displayedTrack = track,
             // The cached snapshot predates this session's own buffer reading — show it at the live
             // edge (no lead) rather than guess; the first live poll below corrects it.
-            trackAudibleAtMs = track?.timestamp?.let { it * 1000 },
+            trackAudibleAtMs = track?.audibleAtMs(leadMs = 0L),
         )
     }
 
@@ -121,18 +119,13 @@ class PlayerViewModel(private val api: SubwaveApi, private val cache: NowPlaying
             val likeStatus = runCatching { api.likeStatus() }.getOrNull()
             cache.save(nowPlaying, state, session)
 
-            val bufSec = nowPlaying.stream?.bufferSeconds
-            // Clamped: a bad value here would either park the clock in the far future or wind it back
-            // past the track start.
-            if (bufSec != null && bufSec.isFinite()) {
-                leadMs = (bufSec.coerceIn(0.0, MAX_BUFFER_SECONDS) * 1000).toLong()
-            }
+            nowPlaying.stream?.leadMsOrNull()?.let { leadMs = it }
 
             val track = nowPlaying.nowPlaying
             val trackKey = trackKeyOf(track)
             // Shift into listener-time: track.timestamp is the live edge, and the audio reaches this
             // listener leadMs later.
-            val audibleAtMs = track?.timestamp?.let { it * 1000 + leadMs }
+            val audibleAtMs = track?.audibleAtMs(leadMs)
             val previous = _uiState.value as? PlayerUiState.Ready
 
             if (trackKey != lastTrackKey) {
