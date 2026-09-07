@@ -143,8 +143,6 @@ fun DjThinkingTicker(
         text = text,
         style = type.bodyRegular.copy(fontSize = 13.sp),
         color = if (isError) derived.destructive else derived.inkFaint,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp)
